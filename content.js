@@ -1,6 +1,10 @@
 console.log("Notion Math Converter content script loaded.");
 
-const EQUATION_REGEX = /(\$\$[\s\S]*?\$\$|\$[^\$\n]*?\$)/;
+// Block: $$...$$ (non-empty). Inline: $...$ but NOT currency like "$5 and $10".
+// Currency is excluded by requiring the opening $ to be followed by a non-space,
+// the closing $ to be preceded by a non-space, and crucially the closing $ to
+// NOT be followed by a digit (so "$5 and $10" never matches).
+const EQUATION_REGEX = /(\$\$[\s\S]+?\$\$|\$(?!\s)[^\n$]+?(?<!\s)\$(?!\d))/;
 const TIMING = {
   // Wait after focusing an editable block so Notion registers the focus (milliseconds)
   FOCUS: 50,
@@ -46,6 +50,14 @@ async function convertMathEquations() {
   if (isConverting) return;
   isConverting = true;
 
+  // Per-run memory of already-handled items, keyed by a STABLE id (block id +
+  // text) — NOT by DOM node references or DOM attributes. Notion re-renders a
+  // block on every edit, replacing its node objects and wiping any attribute we
+  // set, so reference/attribute-based dedupe silently fails and the scan loop
+  // spins forever (the page-freeze bug). A string key on data-block-id survives
+  // those re-renders.
+  const processedKeys = new Set();
+
   window.focus();
   await delay(50);
 
@@ -55,43 +67,63 @@ async function convertMathEquations() {
   );
 
   try {
-    await scanAndConvert(document.body);
+    await scanAndConvert(document.body, processedKeys);
   } finally {
     removeStyleTag();
     isConverting = false;
   }
 }
 
+// Stable identity helpers. Notion blocks carry a persistent data-block-id that
+// outlives re-renders, so we dedupe by (block id + equation text) rather than
+// by the volatile DOM node objects.
+function blockIdOf(el) {
+  const block = el && el.closest ? el.closest("[data-block-id]") : null;
+  return block ? block.getAttribute("data-block-id") : null;
+}
+
+function equationKey(node, text) {
+  return `eq|${blockIdOf(node.parentElement) || "noid"}|${text}`;
+}
+
+function toggleKey(toggleEl) {
+  return `tg|${blockIdOf(toggleEl) || "noid"}`;
+}
+
 // Unified DOM-order scan: processes equations and folded toggles in the order
 // they appear on the page, recursing into toggle content when encountered.
 
-function findNextItem(root) {
+function findNextItem(root, processedKeys) {
   const equations = findEquations(root);
-  const toggles = findFoldedToggles(root).filter(
-    (t) => !t.hasAttribute("data-nmq-processed")
-  );
+  const toggles = findFoldedToggles(root);
 
   const candidates = [];
 
   for (const eq of equations) {
-    const rect = eq.parentElement?.getBoundingClientRect();
-    if (!rect) continue;
     const match = eq.nodeValue.match(EQUATION_REGEX);
     if (!match) continue;
+    const key = equationKey(eq, match[0]);
+    if (processedKeys.has(key)) continue; // already attempted this run
+    const rect = eq.parentElement?.getBoundingClientRect();
+    if (!rect) continue;
     candidates.push({
       type: "equation",
       node: eq,
       text: match[0],
+      key,
       top: rect.top + window.scrollY,
       left: rect.left + window.scrollX,
     });
   }
 
   for (const toggle of toggles) {
+    const key = toggleKey(toggle);
+    if (processedKeys.has(key)) continue;
     const rect = toggle.getBoundingClientRect();
     candidates.push({
       type: "toggle",
       element: toggle,
+      key,
       top: rect.top + window.scrollY,
       left: rect.left + window.scrollX,
     });
@@ -101,20 +133,36 @@ function findNextItem(root) {
   return candidates[0] || null;
 }
 
-async function scanAndConvert(root) {
-  while (true) {
-    const next = findNextItem(root);
+async function scanAndConvert(root, processedKeys) {
+  // Hard backstop; real pages have far fewer items than this.
+  const MAX_ITERATIONS = 500;
+  let iterations = 0;
+
+  while (iterations++ < MAX_ITERATIONS) {
+    const next = findNextItem(root, processedKeys);
     if (!next) break;
+
+    // Mark BEFORE acting. findNextItem only ever returns un-marked items, so
+    // registering the key here guarantees the set grows every iteration and the
+    // loop always terminates — regardless of whether the conversion succeeds or
+    // Notion re-renders the block underneath us. This is the core freeze fix.
+    processedKeys.add(next.key);
 
     if (next.type === "equation") {
       await convertSingleEquation(next.node, next.text);
     } else {
-      await processFoldedToggleInPlace(next.element);
+      await processFoldedToggleInPlace(next.element, processedKeys);
     }
+  }
+
+  if (iterations >= MAX_ITERATIONS) {
+    console.warn(
+      "Notion Math Converter: stopped after hitting the iteration limit."
+    );
   }
 }
 
-async function processFoldedToggleInPlace(toggleEl) {
+async function processFoldedToggleInPlace(toggleEl, processedKeys) {
   if (!document.contains(toggleEl)) return;
 
   try {
@@ -125,13 +173,12 @@ async function processFoldedToggleInPlace(toggleEl) {
   }
 
   try {
-    await scanAndConvert(toggleEl);
+    await scanAndConvert(toggleEl, processedKeys);
   } catch (err) {
     console.error("Equation conversion inside toggle failed:", err);
   }
 
   collapseToggle(toggleEl);
-  toggleEl.setAttribute("data-nmq-processed", "");
 }
 
 function removeStyleTag() {
@@ -141,6 +188,9 @@ function removeStyleTag() {
 
 // Equation Conversion
 
+// Each equation is attempted at most once per run (the caller registers its key
+// before calling us), so early returns here simply skip an un-convertible item
+// without any retry risk.
 async function convertSingleEquation(node, equationText) {
   try {
     const startIndex = node.nodeValue.indexOf(equationText);
@@ -172,6 +222,13 @@ async function convertSingleEquation(node, equationText) {
     const latexContent = isDisplayEquation
       ? equationText.slice(2, -2).trim()
       : equationText.slice(1, -1);
+
+    // Skip empty equations like "$$ $$" or "$ $": converting them only creates
+    // blank math blocks or triggers KaTeX errors.
+    if (!latexContent.trim()) {
+      console.warn("Skipping empty equation:", equationText);
+      return;
+    }
 
     if (isDisplayEquation) {
       await convertDisplayEquation(latexContent);
@@ -244,11 +301,15 @@ function insertTextIntoActiveElement(element, text) {
 
 // injects a style rule into the page's <head>.
 function injectCSS(css) {
+  // Drop any leftover tag first so an interrupted previous run can't stack
+  // duplicates or leave dialogs permanently hidden. Fall back to <html> if
+  // <head> isn't available yet.
+  removeStyleTag();
   const style = document.createElement("style");
   style.type = "text/css";
   style.id = "notion-math-converter-hide-dialog";
   style.appendChild(document.createTextNode(css));
-  document.head.appendChild(style);
+  (document.head || document.documentElement).appendChild(style);
 }
 
 // Toggle List Utilities
@@ -310,20 +371,6 @@ function collapseToggle(toggleEl) {
   if (button.getAttribute("aria-expanded") === "false") return;
 
   button.click();
-}
-
-function findContentContainer(toggleEl) {
-  const button = toggleEl.querySelector('div[role="button"]');
-  if (!button) return null;
-
-  const controlsId = button.getAttribute("aria-controls");
-  if (controlsId) {
-    const container = toggleEl.querySelector(`#${CSS.escape(controlsId)}`);
-    if (container) return container;
-  }
-
-  // Fallback: use the toggle element itself as the scan root
-  return toggleEl;
 }
 
 // Toggle Conversion — handled inline by processFoldedToggleInPlace and scanAndConvert above
@@ -394,6 +441,21 @@ function isEditableElement(element) {
   );
 }
 
+// Resolve the correct KeyboardEvent.code for a key. Control keys (Enter, Escape, etc.)
+// have named codes; only single letters use "KeyX". The old code blindly built
+// "Key<NAME>" (e.g. "KeyENTER"), an invalid value that strict key handlers in
+// Notion may ignore, breaking /math confirmation and dialog dismissal.
+function keyEventCode(key) {
+  const NAMED = {
+    Enter: "Enter",
+    Escape: "Escape",
+    Tab: "Tab",
+    Backspace: "Backspace",
+  };
+  if (NAMED[key]) return NAMED[key];
+  return key.length === 1 ? `Key${key.toUpperCase()}` : key;
+}
+
 function dispatchKeyEvent(key, options = {}) {
   const activeElement = document.activeElement;
   if (!activeElement) return;
@@ -401,7 +463,7 @@ function dispatchKeyEvent(key, options = {}) {
   activeElement.dispatchEvent(
     new KeyboardEvent("keydown", {
       key: key,
-      code: options.code || `Key${key.toUpperCase()}`,
+      code: options.code || keyEventCode(key),
       keyCode: options.keyCode || 0,
       which: options.keyCode || 0,
       ctrlKey: options.ctrlKey || false,
