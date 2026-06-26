@@ -12,8 +12,6 @@ const TIMING = {
   QUICK: 20,
   // Wait for dialogs/inputs to appear (Display Block only)
   DIALOG: 100,
-  // Extra time for the math block to fully initialize (Display Block only)
-  MATH_BLOCK: 100,
   // Wait after a conversion for Notion to update the DOM before rescanning/continuing
   POST_CONVERT: 300,
   // Fallback timeout for MutationObserver waiting for toggle content to render
@@ -231,7 +229,7 @@ async function convertSingleEquation(node, equationText) {
     }
 
     if (isDisplayEquation) {
-      await convertDisplayEquation(latexContent);
+      await convertDisplayEquation(latexContent, editableParent);
     } else {
       await convertInlineEquation(latexContent);
     }
@@ -240,40 +238,105 @@ async function convertSingleEquation(node, equationText) {
   }
 }
 
-async function convertDisplayEquation(latexContent) {
-  const selection = window.getSelection();
-
-  selection.deleteFromDocument();
-  await delay(TIMING.FOCUS);
-
+// Convert "$$...$$" into a native Notion block equation via the /math slash
+// command. Every step is guarded so a failure can never corrupt the block:
+//  - Replace the selection with "/math" (no separate delete that would drop the
+//    original content if a later step fails).
+//  - POLL for the equation editor to take focus instead of a fixed delay. Fixed
+//    delays raced with Notion's async menu, so Enter often fired before the menu
+//    existed and landed as a plain newline — the "/math left as text + line split
+//    in two" bug. Polling absorbs that variable render time.
+//  - If the editor never opens, recover the stray "/math" into an inline
+//    "$$...$$" so the equation still renders and no "/math" litter is left.
+async function convertDisplayEquation(latexContent, originBlock) {
+  // insertText replaces the current selection, atomically removing the original
+  // "$$...$$" and typing the slash command in one step.
   document.execCommand("insertText", false, "/math");
   await delay(TIMING.DIALOG);
 
   dispatchKeyEvent("Enter", { keyCode: 13 });
-  await delay(TIMING.MATH_BLOCK);
 
-  if (isEditableElement(document.activeElement)) {
-    insertTextIntoActiveElement(document.activeElement, latexContent);
-  } else {
-    console.warn("Could not find math block input");
+  const editor = await waitForEquationEditor(1500);
+  if (editor) {
+    insertTextIntoActiveElement(editor, latexContent);
+    await delay(TIMING.DIALOG);
+    finishEquationDialog();
+    await delay(TIMING.POST_CONVERT);
+    return;
   }
 
-  await delay(TIMING.DIALOG);
+  // Editor never opened (timing / cursor position). Recover gracefully.
+  console.warn("Equation editor did not open; recovering as inline equation.");
+  await recoverToInline(originBlock, latexContent);
+}
 
-  // Check if there's a KaTeX error in the dialog
+// Poll until an editable element INSIDE Notion's equation dialog takes focus.
+// The equation editor lives in a div[role="dialog"] (the very dialog the injected
+// CSS hides), so a focused editable there is an unambiguous signal — unlike
+// "focus left the origin block", it can't be confused with a re-rendered text
+// block (insertText triggers a re-render that invalidates the origin reference).
+// Polling (not a fixed delay) is what fixes the intermittent /math failures.
+async function waitForEquationEditor(timeout) {
+  const start = performance.now();
+  while (performance.now() - start < timeout) {
+    const el = document.activeElement;
+    if (el && isEditableElement(el) && el.closest('[role="dialog"]')) {
+      return el;
+    }
+    await delay(30);
+  }
+  return null;
+}
+
+// Recover from a failed /math command: find the stray "/math" we typed (Enter
+// may have split it into a sibling block) and replace it with an inline
+// "$$...$$" so the equation still renders — never leaving "/math" text behind
+// or losing the original LaTeX.
+async function recoverToInline(originBlock, latexContent) {
+  const MARKER = "/math";
+  const scopes = [originBlock, document.body].filter(Boolean);
+
+  for (const scope of scopes) {
+    const walker = document.createTreeWalker(
+      scope,
+      NodeFilter.SHOW_TEXT,
+      null,
+      false
+    );
+    let node;
+    while ((node = walker.nextNode())) {
+      const idx = node.nodeValue.indexOf(MARKER);
+      if (idx === -1) continue;
+
+      const editable = findEditableParent(node);
+      if (!editable) continue;
+
+      editable.click();
+      await delay(TIMING.FOCUS);
+      selectText(node, idx, MARKER.length);
+      await delay(TIMING.QUICK);
+
+      const sel = window.getSelection();
+      if (sel.toString() !== MARKER) return; // selection drifted — bail safely
+      document.execCommand("insertText", false, `$$${latexContent}$$`);
+      await delay(TIMING.POST_CONVERT);
+      return;
+    }
+  }
+}
+
+// Close the equation editor: click Done if present, otherwise Escape (which also
+// closes and saves). On a KaTeX error, Escape out without saving garbage.
+function finishEquationDialog() {
   const hasError = document.querySelector('div[role="alert"]') !== null;
-
   if (hasError) {
     console.warn("KaTeX error detected, closing dialog");
     dispatchKeyEvent("Escape", { keyCode: 27 });
-  } else {
-    const doneClicked = clickDoneButton();
-    if (!doneClicked) {
-      dispatchKeyEvent("Escape", { keyCode: 27 });
-    }
+    return;
   }
-
-  await delay(TIMING.POST_CONVERT); // Wait for Notion to process the display equation
+  if (!clickDoneButton()) {
+    dispatchKeyEvent("Escape", { keyCode: 27 });
+  }
 }
 
 async function convertInlineEquation(latexContent) {
